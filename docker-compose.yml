@@ -1,0 +1,12 @@
+services:
+  bot:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    container_name: hits-events-bot
+    restart: unless-stopped
+    env_file:
+      - .env
+    environment:
+      TELEGRAM_BOT_TOKEN: ${TELEGRAM_BOT_TOKEN}
+      EVENTS_RPC_URL: ${EVENTS_RPC_URL:-https://studprofcom.tsu.ru/api/v1/jsonrpc}
