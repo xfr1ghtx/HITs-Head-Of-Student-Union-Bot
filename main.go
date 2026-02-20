@@ -10,6 +10,7 @@ import (
 	"math/big"
 	"net/http"
 	"os"
+	"regexp"
 	"sort"
 	"strconv"
 	"strings"
@@ -27,6 +28,7 @@ const (
 	commandComplimentText = "комплимент профбюро"
 	commandQuestionText   = "вопрос-да/нет"
 	commandAboutText      = "обо мне"
+	commandTeamStatusText = "team status"
 
 	showDirectAnswerCallbackPrefix = "show_direct_answer:"
 	showQuizHintCallbackPrefix     = "show_quiz_hint:"
@@ -35,6 +37,7 @@ const (
 var compliments = generateCompliments()
 var quizQuestions = parseQuizQuestions()
 var directQuestions = parseDirectQuestions()
+var historyDatePattern = regexp.MustCompile(`\d{4}-\d{2}-\d{2}`)
 
 type rpcRequest struct {
 	JSONRPC string         `json:"jsonrpc"`
@@ -53,6 +56,47 @@ type rpcResponse struct {
 		Code    int    `json:"code"`
 		Message string `json:"message"`
 	} `json:"error"`
+}
+
+type usersListRequest struct {
+	JSONRPC string                `json:"jsonrpc"`
+	Method  string                `json:"method"`
+	Params  usersListRequestParam `json:"params"`
+}
+
+type usersListRequestParam struct {
+	Filters usersListFilters `json:"filters"`
+	Page    int              `json:"page"`
+}
+
+type usersListFilters struct {
+	Comission string `json:"comission"`
+}
+
+type usersListResponse struct {
+	Result usersListResult `json:"result"`
+	Error  *struct {
+		Code    int    `json:"code"`
+		Message string `json:"message"`
+	} `json:"error"`
+}
+
+type usersListResult struct {
+	CurrentPage int        `json:"current_page"`
+	LastPage    int        `json:"last_page"`
+	Users       []teamUser `json:"users"`
+}
+
+type teamUser struct {
+	Name                       string `json:"name"`
+	HistoryUpdatingUnionTicket string `json:"history_updating_union_ticket"`
+}
+
+type teamStatusItem struct {
+	Name             string
+	LatestHistoryRaw string
+	LatestHistory    time.Time
+	IsExpired        bool
 }
 
 type event struct {
@@ -83,6 +127,11 @@ func main() {
 	if rpcURL == "" {
 		rpcURL = defaultRPCURL
 	}
+	usersListToken := strings.TrimSpace(os.Getenv("USERS_LIST_BEARER_TOKEN"))
+	usersListComission := strings.TrimSpace(os.Getenv("USERS_LIST_COMISSION"))
+	if usersListComission == "" {
+		usersListComission = "profbyuro-vysshej-it-shkoly"
+	}
 
 	bot, err := tgbotapi.NewBotAPI(token)
 	if err != nil {
@@ -95,6 +144,7 @@ func main() {
 		tgbotapi.BotCommand{Command: "compliment", Description: "Случайный комплимент для Профбюро ВИТШ"},
 		tgbotapi.BotCommand{Command: "question", Description: "Случайный вопрос (квиз или открытый)"},
 		tgbotapi.BotCommand{Command: "about", Description: "Обо мне"},
+		tgbotapi.BotCommand{Command: "team_status", Description: "Статус профбюро по профбилетам"},
 	))
 	if err != nil {
 		log.Printf("failed to set bot commands: %v", err)
@@ -136,6 +186,8 @@ func main() {
 			sendQuestionQuiz(bot, update.Message)
 		case "about":
 			sendAbout(bot, update.Message)
+		case "team_status":
+			sendTeamStatus(bot, update.Message, rpcURL, usersListToken, usersListComission)
 		default:
 			// Ignore unrelated messages to avoid chat spam.
 			continue
@@ -162,6 +214,8 @@ func detectAction(message *tgbotapi.Message) string {
 			return "question"
 		case "about":
 			return "about"
+		case "team_status":
+			return "team_status"
 		default:
 			return ""
 		}
@@ -179,6 +233,8 @@ func detectAction(message *tgbotapi.Message) string {
 		return "question"
 	case commandAboutText:
 		return "about"
+	case commandTeamStatusText:
+		return "team_status"
 	default:
 		return ""
 	}
@@ -211,6 +267,39 @@ func sendEvents(bot *tgbotapi.BotAPI, sourceMessage *tgbotapi.Message, rpcURL st
 	attachReplyContext(sourceMessage, &msg)
 	if _, err := bot.Send(msg); err != nil {
 		log.Printf("failed to send events message: %v", err)
+	}
+}
+
+func sendTeamStatus(bot *tgbotapi.BotAPI, sourceMessage *tgbotapi.Message, rpcURL, bearerToken, comission string) {
+	if sourceMessage == nil {
+		return
+	}
+
+	if bearerToken == "" {
+		msg := tgbotapi.NewMessage(sourceMessage.Chat.ID, "Не настроен USERS_LIST_BEARER_TOKEN. Обратитесь к администратору бота.")
+		attachReplyContext(sourceMessage, &msg)
+		if _, err := bot.Send(msg); err != nil {
+			log.Printf("failed to send missing token message: %v", err)
+		}
+		return
+	}
+
+	users, err := getAllTeamUsers(rpcURL, bearerToken, comission)
+	if err != nil {
+		log.Printf("failed to get team users: %v", err)
+		msg := tgbotapi.NewMessage(sourceMessage.Chat.ID, "Не удалось получить статус команды. Попробуйте чуть позже.")
+		attachReplyContext(sourceMessage, &msg)
+		if _, sendErr := bot.Send(msg); sendErr != nil {
+			log.Printf("failed to send team status error message: %v", sendErr)
+		}
+		return
+	}
+
+	answer := formatTeamStatus(users, time.Now())
+	msg := tgbotapi.NewMessage(sourceMessage.Chat.ID, answer)
+	attachReplyContext(sourceMessage, &msg)
+	if _, err := bot.Send(msg); err != nil {
+		log.Printf("failed to send team status message: %v", err)
 	}
 }
 
@@ -275,6 +364,167 @@ func getEvents(rpcURL, dateFrom, dateTo string) ([]event, error) {
 	})
 
 	return parsed.Result, nil
+}
+
+func getAllTeamUsers(rpcURL, bearerToken, comission string) ([]teamUser, error) {
+	var (
+		page     = 1
+		lastPage = 1
+		allUsers []teamUser
+	)
+
+	client := &http.Client{Timeout: 20 * time.Second}
+
+	for page <= lastPage {
+		requestPayload := usersListRequest{
+			JSONRPC: "2.0",
+			Method:  "getUsersList",
+			Params: usersListRequestParam{
+				Filters: usersListFilters{Comission: comission},
+				Page:    page,
+			},
+		}
+
+		body, err := json.Marshal(requestPayload)
+		if err != nil {
+			return nil, fmt.Errorf("marshal users list request payload: %w", err)
+		}
+
+		req, err := http.NewRequest(http.MethodPost, rpcURL, bytes.NewReader(body))
+		if err != nil {
+			return nil, fmt.Errorf("create users list request: %w", err)
+		}
+		req.Header.Set("Content-Type", "application/json")
+		req.Header.Set("Authorization", "Bearer "+bearerToken)
+
+		resp, err := client.Do(req)
+		if err != nil {
+			return nil, fmt.Errorf("do users list request on page %d: %w", page, err)
+		}
+
+		var parsed usersListResponse
+		if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+			resp.Body.Close()
+			return nil, fmt.Errorf("unexpected users list status code on page %d: %d", page, resp.StatusCode)
+		}
+
+		if err := json.NewDecoder(resp.Body).Decode(&parsed); err != nil {
+			resp.Body.Close()
+			return nil, fmt.Errorf("decode users list response on page %d: %w", page, err)
+		}
+		resp.Body.Close()
+
+		if parsed.Error != nil {
+			return nil, fmt.Errorf("users list rpc error on page %d: %s", page, parsed.Error.Message)
+		}
+
+		allUsers = append(allUsers, parsed.Result.Users...)
+		if parsed.Result.LastPage > 0 {
+			lastPage = parsed.Result.LastPage
+		}
+		page++
+	}
+
+	return allUsers, nil
+}
+
+func formatTeamStatus(users []teamUser, now time.Time) string {
+	if len(users) == 0 {
+		return "Список команды пуст."
+	}
+
+	today, err := time.ParseInLocation(dateLayout, now.Format(dateLayout), now.Location())
+	if err != nil {
+		today = now
+	}
+	items := make([]teamStatusItem, 0, len(users))
+	for _, user := range users {
+		latestHistoryRaw := latestHistoryDate(user.HistoryUpdatingUnionTicket)
+		latestHistoryParsed, err := time.ParseInLocation(dateLayout, latestHistoryRaw, now.Location())
+		if err != nil {
+			latestHistoryParsed = time.Time{}
+		}
+
+		items = append(items, teamStatusItem{
+			Name:             strings.TrimSpace(user.Name),
+			LatestHistoryRaw: latestHistoryRaw,
+			LatestHistory:    latestHistoryParsed,
+			IsExpired:        latestHistoryParsed.IsZero() || latestHistoryParsed.Before(today),
+		})
+	}
+
+	sort.SliceStable(items, func(i, j int) bool {
+		if items[i].IsExpired != items[j].IsExpired {
+			return items[i].IsExpired
+		}
+
+		if items[i].LatestHistory.IsZero() && !items[j].LatestHistory.IsZero() {
+			return false
+		}
+		if !items[i].LatestHistory.IsZero() && items[j].LatestHistory.IsZero() {
+			return true
+		}
+		if !items[i].LatestHistory.Equal(items[j].LatestHistory) {
+			return items[i].LatestHistory.Before(items[j].LatestHistory)
+		}
+
+		return items[i].Name < items[j].Name
+	})
+
+	var b strings.Builder
+	b.WriteString("Статус команды:\n")
+	for _, item := range items {
+		statusEmoji := "🟢"
+		if item.IsExpired {
+			statusEmoji = "🔴"
+		}
+
+		name := item.Name
+		if name == "" {
+			name = "Без имени"
+		}
+		latestHistory := item.LatestHistoryRaw
+		if latestHistory == "" {
+			latestHistory = "не указано"
+		}
+
+		b.WriteString(fmt.Sprintf("%s - %s - %s\n", statusEmoji, name, latestHistory))
+	}
+
+	return strings.TrimSpace(b.String())
+}
+
+func latestHistoryDate(historyRaw string) string {
+	historyRaw = strings.TrimSpace(historyRaw)
+	if historyRaw == "" {
+		return ""
+	}
+
+	var entries []string
+	if err := json.Unmarshal([]byte(historyRaw), &entries); err != nil {
+		entries = []string{historyRaw}
+	}
+
+	var latest time.Time
+	var found bool
+	for _, entry := range entries {
+		for _, rawDate := range historyDatePattern.FindAllString(entry, -1) {
+			parsedDate, err := time.Parse(dateLayout, rawDate)
+			if err != nil {
+				continue
+			}
+			if !found || parsedDate.After(latest) {
+				latest = parsedDate
+				found = true
+			}
+		}
+	}
+
+	if !found {
+		return ""
+	}
+
+	return latest.Format(dateLayout)
 }
 
 func formatEvents(events []event, dateFrom, dateTo string) string {
@@ -1370,8 +1620,9 @@ func helpText() string {
 		"• `/month` или \"События на ближайший месяц\"\n" +
 		"• `/compliment` или \"Комплимент профбюро\"\n" +
 		"• `/question` или \"Вопрос-да/нет\" \\(квиз или открытый вопрос\\)\n" +
-		"• `/about` или \"Обо мне\"\n\n" +
-		"_В групповых чатах используйте `/week`, `/month`, `/compliment`, `/question` и `/about`\\._"
+		"• `/about` или \"Обо мне\"\n" +
+		"• `/team_status` или \"team status\"\n\n" +
+		"_В групповых чатах используйте `/week`, `/month`, `/compliment`, `/question`, `/about` и `/team_status`\\._"
 }
 
 func commandKeyboard() tgbotapi.ReplyKeyboardMarkup {
@@ -1390,6 +1641,9 @@ func commandKeyboard() tgbotapi.ReplyKeyboardMarkup {
 		),
 		tgbotapi.NewKeyboardButtonRow(
 			tgbotapi.NewKeyboardButton("Обо мне"),
+		),
+		tgbotapi.NewKeyboardButtonRow(
+			tgbotapi.NewKeyboardButton("team status"),
 		),
 	)
 }
